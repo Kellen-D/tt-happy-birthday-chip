@@ -7,12 +7,12 @@
  *   uio_out[7]  the same signal, on the Tiny Tapeout audio PMOD pin
  *   ui_in[7]    unused
  *
- * Expects a 50 MHz clock. The tune is a 32 step loop at 120 BPM, so one turn
- * round takes 16 seconds. Pressing a button records that pitch on the beat that
+ * Expects a 50 MHz clock. The tune is a 16 step loop at 120 BPM, so one turn
+ * round takes 8 seconds. Pressing a button records that pitch on the beat that
  * is playing at that moment: press once to record a note, again to erase it.
  *
  * Three blocks do the work:
- *   the song   32 columns, one note code each, the recorded notes
+ *   the song   162 columns, one note code each, the recorded notes
  *   the tempo  counts clock ticks to step through the columns, one per beat
  *   the tone   divides the clock down to the pitch of the note
  *
@@ -29,8 +29,8 @@ module tt_um_kellen_d_happy_birthday_chip #(
     // The clock the chip runs from, in Hz. Every interval below is derived from
     // this one number, so retargeting the design is a single edit.
     parameter CLOCK_HZ = 50000000,
-    // Tempo in beats a minute. The loop is 32 beats long, so at 120 BPM one turn
-    // round takes 16 seconds.
+    // Tempo in beats a minute. The loop is 16 beats long, so at 120 BPM one turn
+    // round takes 8 seconds.
     parameter BPM = 120
 ) (
     input  wire [7:0] ui_in,
@@ -48,7 +48,7 @@ module tt_um_kellen_d_happy_birthday_chip #(
     localparam G4 = 3'd0, A4 = 3'd1, B4 = 3'd2, C5 = 3'd3,
                D5 = 3'd4, E5 = 3'd5, F5 = 3'd6, EMPTY = 3'd7;
 
-    localparam COLS = 32;   // beats in the loop
+    localparam COLS = 16;   // beats in the loop
 
     // ---- timing -------------------------------------------------------------
     // One beat lasts 60/BPM seconds, which is this many clock ticks. Divide
