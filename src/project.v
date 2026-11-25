@@ -1,31 +1,27 @@
 /*
  * Music looper chip: records notes from seven buttons and plays them back as a
- * loop, as a square wave on one pin. There are two voices, a melody and a harmony
- * a third above it, and they play together.
+ * loop, one note per beat, as a square wave on one pin.
  *
  *   ui_in[6:0]  seven note buttons, one per pitch (row 0 = lowest)
  *   ui_in[7]    unused
- *   uio_in[0]   voice select: low records the melody, high records the harmony
  *   uo_out[0]   audio out (connect a small speaker)
  *   uio_out[7]  the same signal, on the Tiny Tapeout audio PMOD pin
  *
- * Expects a 50 MHz clock. The tune is a 16 step loop at 120 BPM, so one turn
- * round takes 8 seconds. Pressing a button records that pitch on the beat that
- * is playing at that moment: press once to record a note, again to erase it.
- * The voice select pin chooses which of the two voices the press goes to, so a
- * harmony line can be laid down first and a melody played over it second.
+ * Expects a 50 MHz clock. The tune is a 32 step loop at 240 BPM, so one turn
+ * round takes 8 seconds, four beats a second. Pressing a button records that
+ * pitch on the beat that is playing at that moment: press once to record a note,
+ * again to erase it.
  *
- * Four blocks do the work:
- *   the songs  two of 16 columns, one note code each, melody and harmony
+ * Three blocks do the work:
+ *   the song  32 columns, one note code each, the recorded notes
  *   the tempo  counts clock ticks to step through the columns, one per beat
- *   the tones  divide the clock down to the pitch of each voice's note
- *   the mixer  ORs the two square waves onto the one pin
+ *   the tone   divides the clock down to the pitch of the note
  *
- * Each song stores one three bit code per beat rather than a bit per row. Codes
- * 0 to 6 are the seven pitches and code 7 means empty. The harmony uses the same
- * codes, so its half period is a shift of the same table and no second table is
- * needed. That keeps the design small enough for a 1x1 tile. Playback only ever
- * plays one note per voice per beat, so nothing is lost.
+ * The song stores one three bit code per beat rather than a bit per row. Codes
+ * 0 to 6 are the seven pitches and code 7 means empty. That is 96 flip flops
+ * instead of 224, and a three bit read instead of seven, which is what keeps the
+ * design small enough for a 1x1 tile. Playback only ever plays one note per
+ * beat, so nothing is lost.
  */
 
 `default_nettype none
@@ -34,13 +30,9 @@ module tt_um_kellen_d_happy_birthday_chip #(
     // The clock the chip runs from, in Hz. Every interval below is derived from
     // this one number, so retargeting the design is a single edit.
     parameter CLOCK_HZ = 50000000,
-    // Tempo in beats a minute. The loop is 16 beats long, so at 120 BPM one turn
-    // round takes 8 seconds.
-    parameter BPM = 120,
-    // How many octaves ABOVE the melody's own octave the harmony voice plays. Each
-    // octave halves the half period, a shift right, so the harmony reuses the
-    // melody's table. 0 keeps it in the same octave as the melody.
-    parameter HARM_OCTAVE = 1
+    // Tempo in beats a minute. The loop is 32 beats long, so at 240 BPM one turn
+    // round takes 8 seconds, four beats a second.
+    parameter BPM = 240
 ) (
     input  wire [7:0] ui_in,
     output wire [7:0] uo_out,
@@ -57,7 +49,7 @@ module tt_um_kellen_d_happy_birthday_chip #(
     localparam G4 = 3'd0, A4 = 3'd1, B4 = 3'd2, C5 = 3'd3,
                D5 = 3'd4, E5 = 3'd5, F5 = 3'd6, EMPTY = 3'd7;
 
-    localparam COLS = 16;   // beats in the loop
+    localparam COLS = 32;   // beats in the loop
 
     // ---- timing -------------------------------------------------------------
     // One beat lasts 60/BPM seconds, which is this many clock ticks. Divide
@@ -67,12 +59,11 @@ module tt_um_kellen_d_happy_birthday_chip #(
     localparam integer BEAT_TICKS = 60 * (CLOCK_HZ / BPM);
     localparam integer BEAT_BITS  = $clog2(BEAT_TICKS);
 
-    // ---- the songs ------------------------------------------------------------
-    // Two of them, one per voice, each 16 columns holding one note code. EMPTY
-    // means nothing plays on that beat. One code per beat, rather than a bit per
-    // row, is what keeps the memory small enough to fit a 1x1 tile.
-    reg [2:0] song      [0:COLS-1];   // melody
-    reg [2:0] harm_song [0:COLS-1];   // harmony
+    // ---- the song -------------------------------------------------------------
+    // 32 columns, one per beat, each holding one note code. EMPTY means nothing
+    // plays on that beat. One code per beat, rather than a bit per row, is what
+    // keeps the memory small enough to fit a 1x1 tile.
+    reg [2:0] song [0:COLS-1];
 
     // On reset the memory is wiped, one column a clock, before the loop begins.
     localparam S_CLEAR = 1'b0, S_RUN = 1'b1;
@@ -137,16 +128,6 @@ module tt_um_kellen_d_happy_birthday_chip #(
     end
     wire [6:0] pressed = btn_state & ~btn_prev;   // one pulse as a button goes down
 
-    // ---- the voice select -----------------------------------------------------
-    // uio_in[0] picks which voice a press records into. Two flops settle it so the
-    // rest of the logic sees a clean level.
-    reg mode_s0, mode_s1;
-    always @(posedge clk) begin
-        mode_s0 <= uio_in[0];
-        mode_s1 <= mode_s0;
-    end
-    wire mode_harm = mode_s1;   // low = melody, high = harmony
-
     // Which row was pressed. If several are, the lowest one wins, the same order
     // the tone uses to choose a note.
     reg [2:0] pressed_row;
@@ -174,35 +155,26 @@ module tt_um_kellen_d_happy_birthday_chip #(
             clear_col <= 5'd0;
         end else case (state)
             S_CLEAR: begin
-                song[clear_col]      <= EMPTY;
-                harm_song[clear_col] <= EMPTY;
+                song[clear_col] <= EMPTY;
                 if (clear_col == COLS - 1)
                     state <= S_RUN;
                 else
                     clear_col <= clear_col + 5'd1;
             end
             default: begin   // S_RUN
-                if (pressed_any) begin
-                    if (mode_harm)
-                        harm_song[column] <= (harm_song[column] == pressed_row) ? EMPTY : pressed_row;
-                    else
-                        song[column]      <= (song[column] == pressed_row) ? EMPTY : pressed_row;
-                end
+                if (pressed_any)
+                    song[column] <= (song[column] == pressed_row) ? EMPTY : pressed_row;
             end
         endcase
     end
 
-    // ---- which notes are playing ----------------------------------------------
+    // ---- which note is playing ------------------------------------------------
     wire [2:0] note = song[column];
     wire       note_on = (state == S_RUN) && (note != EMPTY);
 
     // The note code is the pitch, except on an empty beat, where it is shown as
     // G4 so the waveform never shows an invalid pitch.
     wire [2:0] pitch = (note == EMPTY) ? G4 : note;
-
-    wire [2:0] harm_note = harm_song[column];
-    wire       harm_on = (state == S_RUN) && (harm_note != EMPTY);
-    wire [2:0] harm_pitch = (harm_note == EMPTY) ? G4 : harm_note;
 
     // ---- the pitch table ------------------------------------------------------
     // Clock ticks in half a cycle of each note: CLOCK_HZ / (2 x frequency).
@@ -212,8 +184,7 @@ module tt_um_kellen_d_happy_birthday_chip #(
         HP_D5 = CLOCK_HZ / (2*587), HP_E5 = CLOCK_HZ / (2*659),
         HP_F5 = CLOCK_HZ / (2*698);
 
-    // A function so both voices share the one table. The bass simply shifts the
-    // melody's value down by BASS_OCTAVE octaves.
+    // Look up the half period for a note code.
     function [15:0] half_period_of;
         input [2:0] note_code;
         begin
@@ -231,14 +202,11 @@ module tt_um_kellen_d_happy_birthday_chip #(
     endfunction
 
     wire [15:0] half_period = half_period_of(pitch);
-    // The harmony is the same table shifted up HARM_OCTAVE octaves, a shift right.
-    // It never grows, so it needs no extra bits.
-    wire [15:0] harm_half_period = half_period_of(harm_pitch) >> HARM_OCTAVE;
 
-    // ---- the tones ------------------------------------------------------------
-    // Each counts up to half a cycle, then flips its output. That makes a square
-    // wave. Each restarts at the start of every beat so each note begins in the
-    // same place, and a short silence at the end of the beat keeps notes apart.
+    // ---- the tone -------------------------------------------------------------
+    // Counts up to half a cycle, then flips the output. That makes a square wave.
+    // It restarts at the start of every beat so each note begins in the same
+    // place, and a short silence at the end of the beat keeps the notes apart.
     wire gap = (beat_tick >= BEAT_TICKS - (BEAT_TICKS >> 3));
 
     reg [15:0] tone_count;
@@ -255,28 +223,12 @@ module tt_um_kellen_d_happy_birthday_chip #(
         end
     end
 
-    reg [15:0] harm_count;
-    reg        harm_audio;
-    always @(posedge clk) begin
-        if (!rst_n || beat_done || !harm_on || gap) begin
-            harm_count <= 16'd0;
-            harm_audio <= 1'b0;
-        end else if (harm_count == harm_half_period - 16'd1) begin
-            harm_count <= 16'd0;
-            harm_audio <= ~harm_audio;
-        end else begin
-            harm_count <= harm_count + 16'd1;
-        end
-    end
-
-    // ---- the mixer ------------------------------------------------------------
-    // Both voices are square waves on the one pin, OR'd together.
-    wire speaker = audio | harm_audio;
+    wire speaker = audio;
 
     assign uo_out  = {7'b0, speaker};
     assign uio_out = {speaker, 7'b0};
     assign uio_oe  = 8'h80;
 
-    wire _unused_ok = &{ena, ui_in[7], uio_in[7:1]};
+    wire _unused_ok = &{ena, ui_in[7], uio_in};
 
 endmodule
