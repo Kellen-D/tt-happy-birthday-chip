@@ -7,11 +7,14 @@
  *               leave the loop exactly as it is
  *   uio_in[1:0] volume: 00 = 0 %, 01 = 25 %, 10 = 50 %, 11 = 100 %, applied
  *               to both the note and the drum
+ *   uio_in[3:2] tempo: 00 = BPM (the parameter, 240 by default), 01 = 2x BPM,
+ *               10 = BPM/2, 11 = BPM/4; selected at run time, no rebuild needed
  *   uo_out[0]   audio out (connect a small speaker)
  *   uio_out[7]  the same signal, on the Tiny Tapeout audio PMOD pin
  *
- * Expects a 50 MHz clock. The tune is a 32 step loop at 240 BPM, so one turn
- * round takes 8 seconds, four beats a second. Pressing a button records that
+ * Expects a 50 MHz clock. The tune is a 32 step loop; at the default 240 BPM one
+ * turn round takes 8 seconds, four beats a second, and the tempo is selectable on
+ * uio_in[3:2]. Pressing a button records that
  * pitch on the beat that is playing at that moment: press once to record a note,
  * again to erase it.
  *
@@ -62,13 +65,32 @@ module tt_um_kellen_d_happy_birthday_chip #(
     // timing 
     // One beat lasts 60/BPM seconds, which is this many clock ticks. Divide
     // before multiplying: CLOCK_HZ * 60 is 3,000,000,000 at 50 MHz, which
-    // overflows a 32 bit integer and would make BEAT_TICKS negative, freezing
-    // the beat counter for good. Dividing first keeps every value in range.
-    localparam integer BEAT_TICKS = 60 * (CLOCK_HZ / BPM);
-    localparam integer BEAT_BITS  = $clog2(BEAT_TICKS);
-    // One less than a full beat, at the counter's width, for the end-of-beat test.
-    localparam integer         BEAT_LAST_I = BEAT_TICKS - 1;
-    localparam [BEAT_BITS-1:0] BEAT_LAST   = BEAT_LAST_I[BEAT_BITS-1:0];
+    // overflows a 32 bit integer, so the value would go negative and freeze the
+    // beat counter for good. Dividing first keeps every value in range.
+    //
+    // uio_in[3:2] selects the tempo at run time, as a multiple of BPM:
+    //   00 = x1 (BPM, the default)   01 = x2
+    //   10 = x1/2                    11 = x1/4 (slowest)
+    // The slowest tempo makes the longest beat, and that sets the counter width.
+    localparam integer BEAT_TICKS = 60 * (CLOCK_HZ / BPM);   // one beat at BPM
+    localparam integer BEAT_FAST2 = BEAT_TICKS / 2;          // double tempo
+    localparam integer BEAT_SLOW2 = BEAT_TICKS * 2;          // half tempo
+    localparam integer BEAT_SLOW4 = BEAT_TICKS * 4;          // quarter tempo
+    localparam integer BEAT_MAX   = BEAT_SLOW4;              // the longest beat
+    localparam integer BEAT_BITS  = $clog2(BEAT_MAX);
+    // Beat length in clock ticks for the selected tempo, cut to the counter's
+    // width so every comparison below has like widths on both sides.
+    wire [1:0] tempo = uio_in[3:2];
+    wire [BEAT_BITS-1:0] beat_ticks =
+        (tempo == 2'd0) ? BEAT_TICKS[BEAT_BITS-1:0] :
+        (tempo == 2'd1) ? BEAT_FAST2[BEAT_BITS-1:0] :
+        (tempo == 2'd2) ? BEAT_SLOW2[BEAT_BITS-1:0] :
+                          BEAT_SLOW4[BEAT_BITS-1:0];
+    // One less than a full beat, and the gap and drum thresholds, all at the
+    // counter's width so the end-of-beat, gap and drum tests compare like widths.
+    wire [BEAT_BITS-1:0] beat_last  = beat_ticks - 1'b1;
+    wire [BEAT_BITS-1:0] gap_start  = beat_ticks - (beat_ticks >> 3);
+    wire [BEAT_BITS-1:0] perc_ticks = beat_ticks >> 3;
 
     // song
     // 32 columns, one per beat, each holding one note code. EMPTY means nothing
@@ -82,10 +104,11 @@ module tt_um_kellen_d_happy_birthday_chip #(
     reg [4:0] clear_col;
 
     // tempo 
-    // beat_tick counts clock ticks up to one beat. column is the beat now playing.
+    // beat_tick counts clock ticks up to one beat, whose length beat_ticks above
+    // sets from uio_in[3:2]. column is the beat now playing.
     reg [BEAT_BITS-1:0] beat_tick;
     reg [4:0]           column;
-    wire beat_done = (beat_tick == BEAT_LAST);
+    wire beat_done = (beat_tick == beat_last);
 
     always @(posedge clk) begin
         if (!rst_n) begin
@@ -228,9 +251,7 @@ module tt_um_kellen_d_happy_birthday_chip #(
     // waveform is a rectangle of that duty. It restarts at the start of every beat
     // so each note begins in the same place, and a short silence at the end of the
     // beat keeps the notes apart.
-    localparam integer         GAP_START_I = BEAT_TICKS - (BEAT_TICKS >> 3);
-    localparam [BEAT_BITS-1:0] GAP_START   = GAP_START_I[BEAT_BITS-1:0];
-    wire gap = (beat_tick >= GAP_START);
+    wire gap = (beat_tick >= gap_start);
     wire [16:0] period = {half_period, 1'b0};   // 2 * half_period
 
     reg [16:0] tone_count;
@@ -270,10 +291,8 @@ module tt_um_kellen_d_happy_birthday_chip #(
         perc_s1 <= perc_s0;
     end
 
-    // Every beat gets one short hit, the first eighth of the beat, silent again
-    // before the note that follows.
-    localparam integer         PERC_TICKS_I = BEAT_TICKS >> 3;
-    localparam [BEAT_BITS-1:0] PERC_TICKS   = PERC_TICKS_I[BEAT_BITS-1:0];
+    // Every beat gets one short hit, the first eighth of the beat (perc_ticks,
+    // set with the beat length above), silent again before the note that follows.
 
     // A maximal length 16 bit LFSR, taps at 16, 14, 13 and 11. It runs free and
     // only ever reaches the pin through the gate below.
@@ -295,7 +314,7 @@ module tt_um_kellen_d_happy_birthday_chip #(
                       (vol == 2'd2) ? (lfsr[1] & lfsr[0])           :
                                       lfsr[0];
 
-    wire perc = perc_s1 && (state == S_RUN) && (beat_tick < PERC_TICKS) && perc_noise;
+    wire perc = perc_s1 && (state == S_RUN) && (beat_tick < perc_ticks) && perc_noise;
 
     wire speaker = audio | perc;
 
@@ -303,6 +322,6 @@ module tt_um_kellen_d_happy_birthday_chip #(
     assign uio_out = {speaker, 7'b0};
     assign uio_oe  = 8'h80;
 
-    wire _unused_ok = &{ena, uio_in[7:2]};
+    wire _unused_ok = &{ena, uio_in[7:4]};
 
 endmodule
