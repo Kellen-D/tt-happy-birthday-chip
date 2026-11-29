@@ -3,7 +3,10 @@
  * loop, one note per beat, as a square wave on one pin.
  *
  *   ui_in[6:0]  seven note buttons, one per pitch (row 0 = lowest)
- *   ui_in[7]    unused
+ *   ui_in[7]    percussion: hold high to add a drum hit to every beat, low to
+ *               leave the loop exactly as it is
+ *   uio_in[1:0] volume: 00 = 0 %, 01 = 25 %, 10 = 50 %, 11 = 100 %, applied
+ *               to both the note and the drum
  *   uo_out[0]   audio out (connect a small speaker)
  *   uio_out[7]  the same signal, on the Tiny Tapeout audio PMOD pin
  *
@@ -12,10 +15,11 @@
  * pitch on the beat that is playing at that moment: press once to record a note,
  * again to erase it.
  *
- * Three blocks do the work:
+ * Four blocks do the work:
  *   the song  32 columns, one note code each, the recorded notes
  *   the tempo  counts clock ticks to step through the columns, one per beat
  *   the tone   divides the clock down to the pitch of the note
+ *   the drum   a noise voice, added on top only while ui_in[7] is held high
  *
  * The song stores one three bit code per beat rather than a bit per row. Codes
  * 0 to 6 are the seven pitches and code 7 means empty. That is 96 flip flops
@@ -51,7 +55,7 @@ module tt_um_kellen_d_happy_birthday_chip #(
 
     localparam COLS = 32;   // beats in the loop
 
-    // ---- timing -------------------------------------------------------------
+    // timing 
     // One beat lasts 60/BPM seconds, which is this many clock ticks. Divide
     // before multiplying: CLOCK_HZ * 60 is 3,000,000,000 at 50 MHz, which
     // overflows a 32 bit integer and would make BEAT_TICKS negative, freezing
@@ -59,7 +63,7 @@ module tt_um_kellen_d_happy_birthday_chip #(
     localparam integer BEAT_TICKS = 60 * (CLOCK_HZ / BPM);
     localparam integer BEAT_BITS  = $clog2(BEAT_TICKS);
 
-    // ---- the song -------------------------------------------------------------
+    // song
     // 32 columns, one per beat, each holding one note code. EMPTY means nothing
     // plays on that beat. One code per beat, rather than a bit per row, is what
     // keeps the memory small enough to fit a 1x1 tile.
@@ -70,7 +74,7 @@ module tt_um_kellen_d_happy_birthday_chip #(
     reg       state;
     reg [4:0] clear_col;
 
-    // ---- the tempo ------------------------------------------------------------
+    // tempo 
     // beat_tick counts clock ticks up to one beat. column is the beat now playing.
     reg [BEAT_BITS-1:0] beat_tick;
     reg [4:0]           column;
@@ -87,7 +91,7 @@ module tt_um_kellen_d_happy_birthday_chip #(
         end
     end
 
-    // ---- the buttons ----------------------------------------------------------
+    // buttons 
     // A mechanical switch chatters for about a millisecond when it is pressed. A
     // new value is only believed once it has held steady for that long, so the
     // chatter never gets through and a whole press counts once.
@@ -168,7 +172,7 @@ module tt_um_kellen_d_happy_birthday_chip #(
         endcase
     end
 
-    // ---- which note is playing ------------------------------------------------
+    // which note is playing
     wire [2:0] note = song[column];
     wire       note_on = (state == S_RUN) && (note != EMPTY);
 
@@ -176,7 +180,7 @@ module tt_um_kellen_d_happy_birthday_chip #(
     // G4 so the waveform never shows an invalid pitch.
     wire [2:0] pitch = (note == EMPTY) ? G4 : note;
 
-    // ---- the pitch table ------------------------------------------------------
+    // pitch table 
     // Clock ticks in half a cycle of each note: CLOCK_HZ / (2 x frequency).
     localparam [15:0]
         HP_G4 = CLOCK_HZ / (2*392), HP_A4 = CLOCK_HZ / (2*440),
@@ -203,32 +207,84 @@ module tt_um_kellen_d_happy_birthday_chip #(
 
     wire [15:0] half_period = half_period_of(pitch);
 
-    // ---- the tone -------------------------------------------------------------
-    // Counts up to half a cycle, then flips the output. That makes a square wave.
-    // It restarts at the start of every beat so each note begins in the same
-    // place, and a short silence at the end of the beat keeps the notes apart.
+    // tone 
+    // A full note period is two half periods. tone_count runs 0 to
+    // 2*half_period-1, and the output is high while it is below duty_len, so the
+    // waveform is a rectangle of that duty. It restarts at the start of every beat
+    // so each note begins in the same place, and a short silence at the end of the
+    // beat keeps the notes apart.
     wire gap = (beat_tick >= BEAT_TICKS - (BEAT_TICKS >> 3));
+    wire [16:0] period = {half_period, 1'b0};   // 2 * half_period
 
-    reg [15:0] tone_count;
-    reg        audio;
+    reg [16:0] tone_count;
     always @(posedge clk) begin
         if (!rst_n || beat_done || !note_on || gap) begin
-            tone_count <= 16'd0;
-            audio      <= 1'b0;
-        end else if (tone_count == half_period - 16'd1) begin
-            tone_count <= 16'd0;
-            audio      <= ~audio;
+            tone_count <= 17'd0;
+        end else if (tone_count == period - 17'd1) begin
+            tone_count <= 17'd0;
         end else begin
-            tone_count <= tone_count + 16'd1;
+            tone_count <= tone_count + 17'd1;
         end
     end
 
-    wire speaker = audio;
+    // volume 
+    // uio_in[1:0] picks the loudness. A rectangle of duty d has a fundamental of
+    // (2/pi) sin(pi d), so shortening the high part of every period turns the
+    // volume down. Level 3 is the 50 % square wave, the loudest the pin can be;
+    // level 0 is a true mute.
+    //   level   0     1     2     3
+    //   duty    0    1/8   1/4   1/2   of a period
+    wire [1:0] vol = uio_in[1:0];
+
+    // Duty length in ticks: half a period at full volume, halved each step down,
+    // and zero at level 0.
+    wire [16:0] duty_len = (vol == 2'd0) ? 17'd0
+                         : {1'b0, half_period >> (2'd3 - vol)};
+
+    wire audio = note_on && !gap && (tone_count < duty_len);
+
+    // drum 
+    // NEEDS FIXING
+    // A noise voice, off unless ui_in[7] is held high. The pin is synchronised
+    // through two flops so the rest of the logic sees a clean level.
+    reg perc_s0, perc_s1;
+    always @(posedge clk) begin
+        perc_s0 <= ui_in[7];
+        perc_s1 <= perc_s0;
+    end
+
+    // Every beat gets one short hit, the first eighth of the beat, silent again
+    // before the note that follows.
+    localparam integer PERC_TICKS = BEAT_TICKS >> 3;
+
+    // A maximal length 16 bit LFSR, taps at 16, 14, 13 and 11. It runs free and
+    // only ever reaches the pin through the gate below.
+    reg [15:0] lfsr;
+    always @(posedge clk) begin
+        if (!rst_n) lfsr <= 16'd44257;
+        else        lfsr <= {lfsr[14:0], lfsr[15] ^ lfsr[13] ^ lfsr[12] ^ lfsr[10]};
+    end
+
+    // The drum sounds only while the pin is high, the loop is running, and we are
+    // inside the hit window. It scales with the volume too: the loudness of noise
+    // is the density of its ones, so more LFSR taps are ANDed together as the
+    // volume drops, halving that density a step at a time and silencing it at
+    // level 0. That matches the note's duty table, so both voices track together.
+    // When perc_s1 is low this is 0, so the OR below leaves the audio exactly as
+    // it was.
+    wire perc_noise = (vol == 2'd0) ? 1'b0                         :
+                      (vol == 2'd1) ? (lfsr[2] & lfsr[1] & lfsr[0]) :
+                      (vol == 2'd2) ? (lfsr[1] & lfsr[0])           :
+                                      lfsr[0];
+
+    wire perc = perc_s1 && (state == S_RUN) && (beat_tick < PERC_TICKS) && perc_noise;
+
+    wire speaker = audio | perc;
 
     assign uo_out  = {7'b0, speaker};
     assign uio_out = {speaker, 7'b0};
     assign uio_oe  = 8'h80;
 
-    wire _unused_ok = &{ena, ui_in[7], uio_in};
+    wire _unused_ok = &{ena, uio_in[7:2]};
 
 endmodule
