@@ -3,8 +3,7 @@
  * loop, one note per beat, as a square wave on one pin.
  *
  *   ui_in[6:0]  seven note buttons, one per pitch (row 0 = lowest)
- *   ui_in[7]    percussion: hold high to add a drum hit to every beat, low to
- *               leave the loop exactly as it is
+ *   ui_in[7]    unused; tie it low. The drum voice has been removed to save area
  *   uio_in[1:0] volume: 00 = 0 %, 01 = 25 %, 10 = 50 %, 11 = 100 %, applied
  *               to both the note and the drum
  *   uio_in[3:2] tempo: 00 = BPM (the parameter, 240 by default), 01 = 2x BPM,
@@ -20,11 +19,10 @@
  * pitch on the beat that is playing at that moment: press once to record a note,
  * again to erase it.
  *
- * Four blocks do the work:
+ * Three blocks do the work:
  *   the song  32 columns, one note code each, the recorded notes
  *   the tempo  counts clock ticks to step through the columns, one per beat
  *   the tone   divides the clock down to the pitch of the note
- *   the drum   a noise voice, added on top only while ui_in[7] is held high
  *
  * The song stores one three bit code per beat rather than a bit per row. Codes
  * 0 to 6 are the seven pitches and code 7 means empty. That is 96 flip flops
@@ -88,11 +86,10 @@ module tt_um_kellen_d_happy_birthday_chip #(
         (tempo == 2'd1) ? BEAT_FAST2[BEAT_BITS-1:0] :
         (tempo == 2'd2) ? BEAT_SLOW2[BEAT_BITS-1:0] :
                           BEAT_SLOW4[BEAT_BITS-1:0];
-    // One less than a full beat, and the gap and drum thresholds, all at the
-    // counter's width so the end-of-beat, gap and drum tests compare like widths.
+    // One less than a full beat, and the gap threshold, both at the counter's
+    // width so the end-of-beat and gap tests compare like widths.
     wire [BEAT_BITS-1:0] beat_last  = beat_ticks - 1'b1;
     wire [BEAT_BITS-1:0] gap_start  = beat_ticks - (beat_ticks >> 3);
-    wire [BEAT_BITS-1:0] perc_ticks = beat_ticks >> 3;
 
     // song
     // 32 columns, one per beat, each holding one note code. EMPTY means nothing
@@ -303,46 +300,17 @@ module tt_um_kellen_d_happy_birthday_chip #(
     wire audio = note_on && !gap && (tone_count < duty_len);
 
     // drum 
-    // NEEDS FIXING
-    // A noise voice, off unless ui_in[7] is held high. The pin is synchronised
-    // through two flops so the rest of the logic sees a clean level.
-    reg perc_s0, perc_s1;
-    always @(posedge clk) begin
-        perc_s0 <= ui_in[7];
-        perc_s1 <= perc_s0;
-    end
+    // The drum voice has been removed to fit the 1x1 tile: the 16 bit LFSR, its
+    // two synchroniser flops and the noise mixing logic were the largest single
+    // area saving still available. The audio pin now carries the note alone, and
+    // ui_in[7] is unused.
 
-    // Every beat gets one short hit, the first eighth of the beat (perc_ticks,
-    // set with the beat length above), silent again before the note that follows.
-
-    // A maximal length 16 bit LFSR, taps at 16, 14, 13 and 11. It runs free and
-    // only ever reaches the pin through the gate below.
-    reg [15:0] lfsr;
-    always @(posedge clk) begin
-        if (!rst_n) lfsr <= 16'd44257;
-        else        lfsr <= {lfsr[14:0], lfsr[15] ^ lfsr[13] ^ lfsr[12] ^ lfsr[10]};
-    end
-
-    // The drum sounds only while the pin is high, the loop is running, and we are
-    // inside the hit window. It scales with the volume too: the loudness of noise
-    // is the density of its ones, so more LFSR taps are ANDed together as the
-    // volume drops, halving that density a step at a time and silencing it at
-    // level 0. That matches the note's duty table, so both voices track together.
-    // When perc_s1 is low this is 0, so the OR below leaves the audio exactly as
-    // it was.
-    wire perc_noise = (vol == 2'd0) ? 1'b0                         :
-                      (vol == 2'd1) ? (lfsr[2] & lfsr[1] & lfsr[0]) :
-                      (vol == 2'd2) ? (lfsr[1] & lfsr[0])           :
-                                      lfsr[0];
-
-    wire perc = perc_s1 && (state == S_RUN) && (beat_tick < perc_ticks) && perc_noise;
-
-    wire speaker = audio | perc;
+    wire speaker = audio;
 
     assign uo_out  = {7'b0, speaker};
     assign uio_out = {speaker, 7'b0};
     assign uio_oe  = 8'h80;
 
-    wire _unused_ok = &{ena, uio_in[7:6]};
+    wire _unused_ok = &{ena, ui_in[7], uio_in[7:6]};
 
 endmodule
