@@ -4,12 +4,13 @@
  *
  *   ui_in[6:0]  seven note buttons, one per pitch (row 0 = lowest)
  *   ui_in[7]    unused; tie it low. The drum voice has been removed to save area
- *   uio_in[1:0] volume: 00 = 0 %, 01 = 25 %, 10 = 50 %, 11 = 100 %, applied
- *               to both the note and the drum
+ *   uio_in[1:0] volume: 00 = 0 %, 01 = 25 %, 10 = 50 %, 11 = 100 %
  *   uio_in[3:2] tempo: 00 = BPM (the parameter, 240 by default), 01 = 2x BPM,
  *               10 = BPM/2, 11 = BPM/4; selected at run time, no rebuild needed
  *   uio_in[5:4] octave: 00 = as written, 01 = one octave down, 10 = one octave
  *               up, 11 = two octaves up; selected at run time, mid song
+ *   uio_in[6]   decay: 0 = a flat held tone every beat, 1 = each note starts
+ *               loud and fades away, so the loop sounds plucked rather than held
  *   uo_out[0]   audio out (connect a small speaker)
  *   uio_out[7]  the same signal, on the Tiny Tapeout audio PMOD pin
  *
@@ -297,7 +298,32 @@ module tt_um_kellen_d_happy_birthday_chip #(
     wire [17:0] duty_len = (vol == 2'd0) ? 18'd0
                          : (half_period_oct >> (2'd3 - vol));
 
-    wire audio = note_on && !gap && (tone_count < duty_len);
+    // decay 
+    // uio_in[6] switches the envelope on and off. Off, every beat holds a flat,
+    // organ like tone. On, the duty is shortened over the second half of the
+    // beat, so each note starts loud and fades to a quarter and the loop sounds
+    // plucked rather than held. Because it is the duty that shrinks, and so the
+    // volume, this needs a mux on the duty, not a multiplier.
+    //
+    // This is the smallest form of the feature: one narrow comparator, rather
+    // than three full width ones and a subtractor. Only the top DECAY_BITS of the
+    // beat counter and of half a beat are compared, which is plenty to place the
+    // step and keeps the comparison a fraction of the beat, so it sounds the same
+    // at every tempo. Raising DECAY_BITS places the step more precisely, at the
+    // cost of a wider comparator.
+    localparam integer DECAY_BITS = 8;
+    wire        decay_on = uio_in[6];
+    // Top bits of the beat counter, and of half a beat. A right shift's vacated
+    // top bit is zero, so half_hi is just bit selection: no subtractor, no shift.
+    wire [DECAY_BITS-1:0] tick_hi = beat_tick[BEAT_BITS-1 -: DECAY_BITS];
+    wire [DECAY_BITS-1:0] half_hi = {1'b0, beat_ticks[BEAT_BITS-1 -: DECAY_BITS-1]};
+    wire        decay_late = (tick_hi >= half_hi);
+
+    // Full duty for the first half of the beat, a quarter for the second. Off,
+    // the plain duty is used and the sound is exactly as before.
+    wire [17:0] duty_env = (decay_on && decay_late) ? (duty_len >> 2) : duty_len;
+
+    wire audio = note_on && !gap && (tone_count < duty_env);
 
     // drum 
     // The drum voice has been removed to fit the 1x1 tile: the 16 bit LFSR, its
@@ -311,6 +337,6 @@ module tt_um_kellen_d_happy_birthday_chip #(
     assign uio_out = {speaker, 7'b0};
     assign uio_oe  = 8'h80;
 
-    wire _unused_ok = &{ena, ui_in[7], uio_in[7:6]};
+    wire _unused_ok = &{ena, ui_in[7], uio_in[7]};
 
 endmodule
