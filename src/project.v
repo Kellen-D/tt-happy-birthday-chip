@@ -9,6 +9,8 @@
  *               to both the note and the drum
  *   uio_in[3:2] tempo: 00 = BPM (the parameter, 240 by default), 01 = 2x BPM,
  *               10 = BPM/2, 11 = BPM/4; selected at run time, no rebuild needed
+ *   uio_in[5:4] octave: 00 = as written, 01 = one octave down, 10 = one octave
+ *               up, 11 = two octaves up; selected at run time, mid song
  *   uo_out[0]   audio out (connect a small speaker)
  *   uio_out[7]  the same signal, on the Tiny Tapeout audio PMOD pin
  *
@@ -246,22 +248,40 @@ module tt_um_kellen_d_happy_birthday_chip #(
     wire [15:0] half_period = half_period_of(pitch);
 
     // tone 
-    // A full note period is two half periods. tone_count runs 0 to
-    // 2*half_period-1, and the output is high while it is below duty_len, so the
-    // waveform is a rectangle of that duty. It restarts at the start of every beat
-    // so each note begins in the same place, and a short silence at the end of the
-    // beat keeps the notes apart.
-    wire gap = (beat_tick >= gap_start);
-    wire [16:0] period = {half_period, 1'b0};   // 2 * half_period
+    // octave 
+    // uio_in[5:4] shifts every note by whole octaves at run time, mid song:
+    //   00 = the note as written (current, the default)
+    //   01 = one octave below (the period doubles)
+    //   10 = one octave above (the period halves)
+    //   11 = two octaves above (the period quarters)
+    // An octave is a doubling or halving of the period, so the half period is
+    // scaled here, before the counter that turns it into a waveform, and the note
+    // stays a clean rectangle at every octave. Scaling widens the value by one bit
+    // at the low end, so the counter below carries 18 bits: the lowest note an
+    // octave down is the longest period the chip ever makes.
+    wire [1:0] oct = uio_in[5:4];
+    wire [17:0] half_period_oct =
+        (oct == 2'd0) ? {2'b0,  half_period}       :   // x1  (current)
+        (oct == 2'd1) ? {1'b0,  half_period, 1'b0} :   // x2  (one octave down)
+        (oct == 2'd2) ? {3'b0,  half_period[15:1]} :   // /2  (one octave up)
+                        {4'b0,  half_period[15:2]};    // /4  (two octaves up)
 
-    reg [16:0] tone_count;
+    // A full note period is two of these half periods, once the octave is applied.
+    // tone_count runs 0 to the period minus one, and the output is high while it is
+    // below duty_len, so the waveform is a rectangle of that duty. It restarts at
+    // the start of every beat so each note begins in the same place, and a short
+    // silence at the end of the beat keeps the notes apart.
+    wire gap = (beat_tick >= gap_start);
+    wire [17:0] period = {half_period_oct[16:0], 1'b0};   // 2 * half_period_oct
+
+    reg [17:0] tone_count;
     always @(posedge clk) begin
         if (!rst_n || beat_done || !note_on || gap) begin
-            tone_count <= 17'd0;
-        end else if (tone_count == period - 17'd1) begin
-            tone_count <= 17'd0;
+            tone_count <= 18'd0;
+        end else if (tone_count == period - 18'd1) begin
+            tone_count <= 18'd0;
         end else begin
-            tone_count <= tone_count + 17'd1;
+            tone_count <= tone_count + 18'd1;
         end
     end
 
@@ -275,9 +295,10 @@ module tt_um_kellen_d_happy_birthday_chip #(
     wire [1:0] vol = uio_in[1:0];
 
     // Duty length in ticks: half a period at full volume, halved each step down,
-    // and zero at level 0.
-    wire [16:0] duty_len = (vol == 2'd0) ? 17'd0
-                         : {1'b0, half_period >> (2'd3 - vol)};
+    // and zero at level 0. It follows the octave too, so the duty stays the same
+    // fraction of the (possibly shifted) period.
+    wire [17:0] duty_len = (vol == 2'd0) ? 18'd0
+                         : (half_period_oct >> (2'd3 - vol));
 
     wire audio = note_on && !gap && (tone_count < duty_len);
 
@@ -322,6 +343,6 @@ module tt_um_kellen_d_happy_birthday_chip #(
     assign uio_out = {speaker, 7'b0};
     assign uio_oe  = 8'h80;
 
-    wire _unused_ok = &{ena, uio_in[7:4]};
+    wire _unused_ok = &{ena, uio_in[7:6]};
 
 endmodule
