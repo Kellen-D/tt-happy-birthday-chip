@@ -54,6 +54,10 @@ module tt_um_kellen_d_happy_birthday_chip #(
                D5 = 3'd4, E5 = 3'd5, F5 = 3'd6, EMPTY = 3'd7;
 
     localparam COLS = 32;   // beats in the loop
+    // The last beat, cut to the width of the column counter so both sides of the
+    // comparison are the same width.
+    localparam integer LAST_COL_I = COLS - 1;
+    localparam [4:0]   LAST_COL   = LAST_COL_I[4:0];
 
     // timing 
     // One beat lasts 60/BPM seconds, which is this many clock ticks. Divide
@@ -62,6 +66,9 @@ module tt_um_kellen_d_happy_birthday_chip #(
     // the beat counter for good. Dividing first keeps every value in range.
     localparam integer BEAT_TICKS = 60 * (CLOCK_HZ / BPM);
     localparam integer BEAT_BITS  = $clog2(BEAT_TICKS);
+    // One less than a full beat, at the counter's width, for the end-of-beat test.
+    localparam integer         BEAT_LAST_I = BEAT_TICKS - 1;
+    localparam [BEAT_BITS-1:0] BEAT_LAST   = BEAT_LAST_I[BEAT_BITS-1:0];
 
     // song
     // 32 columns, one per beat, each holding one note code. EMPTY means nothing
@@ -78,7 +85,7 @@ module tt_um_kellen_d_happy_birthday_chip #(
     // beat_tick counts clock ticks up to one beat. column is the beat now playing.
     reg [BEAT_BITS-1:0] beat_tick;
     reg [4:0]           column;
-    wire beat_done = (beat_tick == BEAT_TICKS - 1);
+    wire beat_done = (beat_tick == BEAT_LAST);
 
     always @(posedge clk) begin
         if (!rst_n) begin
@@ -87,7 +94,7 @@ module tt_um_kellen_d_happy_birthday_chip #(
         end else if (state == S_RUN) begin
             beat_tick <= beat_done ? {BEAT_BITS{1'b0}} : beat_tick + 1'b1;
             if (beat_done)
-                column <= (column == COLS - 1) ? 5'd0 : column + 5'd1;
+                column <= (column == LAST_COL) ? 5'd0 : column + 5'd1;
         end
     end
 
@@ -97,6 +104,8 @@ module tt_um_kellen_d_happy_birthday_chip #(
     // chatter never gets through and a whole press counts once.
     localparam integer DEBOUNCE_TICKS = CLOCK_HZ / 1000;   // 1 ms
     localparam integer DEB_BITS = $clog2(DEBOUNCE_TICKS);
+    localparam integer        DEB_LAST_I = DEBOUNCE_TICKS - 1;
+    localparam [DEB_BITS-1:0] DEB_LAST   = DEB_LAST_I[DEB_BITS-1:0];
 
     // Two flops to settle the pins, so the rest of the logic sees a clean signal.
     reg [6:0] btn_s0, btn_s1;
@@ -113,7 +122,7 @@ module tt_um_kellen_d_happy_birthday_chip #(
             btn_state <= 7'b0;
             deb_count <= {DEB_BITS{1'b0}};
         end else if (btn_s1 != btn_state) begin
-            if (deb_count == DEBOUNCE_TICKS - 1) begin
+            if (deb_count == DEB_LAST) begin
                 btn_state <= btn_s1;
                 deb_count <= {DEB_BITS{1'b0}};
             end else begin
@@ -160,7 +169,7 @@ module tt_um_kellen_d_happy_birthday_chip #(
         end else case (state)
             S_CLEAR: begin
                 song[clear_col] <= EMPTY;
-                if (clear_col == COLS - 1)
+                if (clear_col == LAST_COL)
                     state <= S_RUN;
                 else
                     clear_col <= clear_col + 5'd1;
@@ -182,11 +191,17 @@ module tt_um_kellen_d_happy_birthday_chip #(
 
     // pitch table 
     // Clock ticks in half a cycle of each note: CLOCK_HZ / (2 x frequency).
+    // The division is done at full width first, then cut to 16 bits, so no
+    // narrower-than-expression truncation is reported.
+    localparam integer HT_G4 = CLOCK_HZ / (2*392), HT_A4 = CLOCK_HZ / (2*440),
+                       HT_B4 = CLOCK_HZ / (2*494), HT_C5 = CLOCK_HZ / (2*523),
+                       HT_D5 = CLOCK_HZ / (2*587), HT_E5 = CLOCK_HZ / (2*659),
+                       HT_F5 = CLOCK_HZ / (2*698);
     localparam [15:0]
-        HP_G4 = CLOCK_HZ / (2*392), HP_A4 = CLOCK_HZ / (2*440),
-        HP_B4 = CLOCK_HZ / (2*494), HP_C5 = CLOCK_HZ / (2*523),
-        HP_D5 = CLOCK_HZ / (2*587), HP_E5 = CLOCK_HZ / (2*659),
-        HP_F5 = CLOCK_HZ / (2*698);
+        HP_G4 = HT_G4[15:0], HP_A4 = HT_A4[15:0],
+        HP_B4 = HT_B4[15:0], HP_C5 = HT_C5[15:0],
+        HP_D5 = HT_D5[15:0], HP_E5 = HT_E5[15:0],
+        HP_F5 = HT_F5[15:0];
 
     // Look up the half period for a note code.
     function [15:0] half_period_of;
@@ -213,7 +228,9 @@ module tt_um_kellen_d_happy_birthday_chip #(
     // waveform is a rectangle of that duty. It restarts at the start of every beat
     // so each note begins in the same place, and a short silence at the end of the
     // beat keeps the notes apart.
-    wire gap = (beat_tick >= BEAT_TICKS - (BEAT_TICKS >> 3));
+    localparam integer         GAP_START_I = BEAT_TICKS - (BEAT_TICKS >> 3);
+    localparam [BEAT_BITS-1:0] GAP_START   = GAP_START_I[BEAT_BITS-1:0];
+    wire gap = (beat_tick >= GAP_START);
     wire [16:0] period = {half_period, 1'b0};   // 2 * half_period
 
     reg [16:0] tone_count;
@@ -255,7 +272,8 @@ module tt_um_kellen_d_happy_birthday_chip #(
 
     // Every beat gets one short hit, the first eighth of the beat, silent again
     // before the note that follows.
-    localparam integer PERC_TICKS = BEAT_TICKS >> 3;
+    localparam integer         PERC_TICKS_I = BEAT_TICKS >> 3;
+    localparam [BEAT_BITS-1:0] PERC_TICKS   = PERC_TICKS_I[BEAT_BITS-1:0];
 
     // A maximal length 16 bit LFSR, taps at 16, 14, 13 and 11. It runs free and
     // only ever reaches the pin through the gate below.
