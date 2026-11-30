@@ -63,6 +63,16 @@ module tt_um_kellen_d_happy_birthday_chip #(
     localparam integer LAST_COL_I = COLS - 1;
     localparam [4:0]   LAST_COL   = LAST_COL_I[4:0];
 
+    // The control pins are settled through two flops, the same way the buttons
+    // are below. Every tempo, octave, volume and decay path then begins at a flop
+    // rather than at an input pin, which keeps the pin's own delay out of the
+    // comparisons the tempo and tone logic make.
+    reg [6:0] uio_s0, uio_s1;
+    always @(posedge clk) begin
+        uio_s0 <= uio_in[6:0];
+        uio_s1 <= uio_s0;
+    end
+
     // timing 
     // One beat lasts 60/BPM seconds, which is this many clock ticks. Divide
     // before multiplying: CLOCK_HZ * 60 is 3,000,000,000 at 50 MHz, which
@@ -81,7 +91,7 @@ module tt_um_kellen_d_happy_birthday_chip #(
     localparam integer BEAT_BITS  = $clog2(BEAT_MAX);
     // Beat length in clock ticks for the selected tempo, cut to the counter's
     // width so every comparison below has like widths on both sides.
-    wire [1:0] tempo = uio_in[3:2];
+    wire [1:0] tempo = uio_s1[3:2];
     wire [BEAT_BITS-1:0] beat_ticks =
         (tempo == 2'd0) ? BEAT_TICKS[BEAT_BITS-1:0] :
         (tempo == 2'd1) ? BEAT_FAST2[BEAT_BITS-1:0] :
@@ -90,7 +100,15 @@ module tt_um_kellen_d_happy_birthday_chip #(
     // One less than a full beat, and the gap threshold, both at the counter's
     // width so the end-of-beat and gap tests compare like widths.
     wire [BEAT_BITS-1:0] beat_last  = beat_ticks - 1'b1;
-    wire [BEAT_BITS-1:0] gap_start  = beat_ticks - (beat_ticks >> 3);
+    // The gap is the last eighth of the beat: where the beat counter passes
+    // beat_ticks - beat_ticks/8. That threshold is kept in the top bits only, and
+    // compared on the top bits only, exactly as the decay step further down is.
+    // The low bits could move the step by at most one part in 256 of a beat, far
+    // below what can be heard, and it saves a full width subtractor and a full
+    // width comparator on the path that gates the audio.
+    localparam integer GAP_BITS = 8;
+    wire [GAP_BITS-1:0] beat_top = beat_ticks[BEAT_BITS-1 -: GAP_BITS];
+    wire [GAP_BITS-1:0] gap_top  = beat_top - (beat_top >> 3);
 
     // song
     // 32 columns, one per beat, each holding one note code. EMPTY means nothing
@@ -257,7 +275,7 @@ module tt_um_kellen_d_happy_birthday_chip #(
     // stays a clean rectangle at every octave. Scaling widens the value by one bit
     // at the low end, so the counter below carries 18 bits: the lowest note an
     // octave down is the longest period the chip ever makes.
-    wire [1:0] oct = uio_in[5:4];
+    wire [1:0] oct = uio_s1[5:4];
     wire [17:0] half_period_oct =
         (oct == 2'd0) ? {2'b0,  half_period}       :   // x1  (current)
         (oct == 2'd1) ? {1'b0,  half_period, 1'b0} :   // x2  (one octave down)
@@ -269,7 +287,8 @@ module tt_um_kellen_d_happy_birthday_chip #(
     // below duty_len, so the waveform is a rectangle of that duty. It restarts at
     // the start of every beat so each note begins in the same place, and a short
     // silence at the end of the beat keeps the notes apart.
-    wire gap = (beat_tick >= gap_start);
+    wire [GAP_BITS-1:0] tick_top = beat_tick[BEAT_BITS-1 -: GAP_BITS];
+    wire gap = (tick_top >= gap_top);
     wire [17:0] period = {half_period_oct[16:0], 1'b0};   // 2 * half_period_oct
 
     reg [17:0] tone_count;
@@ -290,7 +309,7 @@ module tt_um_kellen_d_happy_birthday_chip #(
     // level 0 is a true mute.
     //   level   0     1     2     3
     //   duty    0    1/8   1/4   1/2   of a period
-    wire [1:0] vol = uio_in[1:0];
+    wire [1:0] vol = uio_s1[1:0];
 
     // Duty length in ticks: half a period at full volume, halved each step down,
     // and zero at level 0. It follows the octave too, so the duty stays the same
@@ -312,7 +331,7 @@ module tt_um_kellen_d_happy_birthday_chip #(
     // at every tempo. Raising DECAY_BITS places the step more precisely, at the
     // cost of a wider comparator.
     localparam integer DECAY_BITS = 8;
-    wire        decay_on = uio_in[6];
+    wire        decay_on = uio_s1[6];
     // Top bits of the beat counter, and of half a beat. A right shift's vacated
     // top bit is zero, so half_hi is just bit selection: no subtractor, no shift.
     wire [DECAY_BITS-1:0] tick_hi = beat_tick[BEAT_BITS-1 -: DECAY_BITS];
