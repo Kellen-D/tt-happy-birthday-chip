@@ -243,11 +243,14 @@ module tt_um_kellen_d_happy_birthday_chip #(
 
     always @(posedge clk) begin
         if (!rst_n_s) begin
+            // Only the run flag is reset directly. song_q is deliberately left
+            // out of the reset: it is 96 flops, and the S_CLEAR cycle below
+            // writes every beat EMPTY on its own, so resetting it too would put
+            // 96 more loads on the reset net for no behavioural gain.
             state  <= S_CLEAR;
-            song_q <= {3*COLS{1'b1}};   // every beat EMPTY
         end else if (state == S_CLEAR) begin
-            // One cycle is all the wipe takes: the loop is already empty from
-            // reset, and this just moves on to running.
+            // One cycle is all the wipe takes: the loop is emptied here, whether
+            // or not the reset reached it.
             state  <= S_RUN;
             song_q <= {3*COLS{1'b1}};
         end else begin   // S_RUN
@@ -346,7 +349,9 @@ module tt_um_kellen_d_happy_birthday_chip #(
 
     reg [17:0] tone_count;
     always @(posedge clk) begin
-        if (!rst_n_s || beat_done || !note_on || gap) begin
+        // No direct reset here: while no note is playing tone_count is held at
+        // zero anyway, so the 18 reset loads would be wasted.
+        if (beat_done || !note_on || gap) begin
             tone_count <= 18'd0;
         end else if (tone_count == period - 18'd1) begin
             tone_count <= 18'd0;
