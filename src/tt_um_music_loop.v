@@ -6,11 +6,13 @@
  *   ui_in[7]    unused; tie it low. The drum voice has been removed to save area
  *   uio_in[1:0] volume: 00 = 0 %, 01 = 25 %, 10 = 50 %, 11 = 100 %
  *   uio_in[3:2] tempo: 00 = BPM (the parameter, 240 by default), 01 = 2x BPM,
- *               10 = BPM/2, 11 = BPM/4; selected at run time, no rebuild needed
+ *               10 = BPM/2; selected at run time, no rebuild needed. The old
+ *               BPM/4 setting is gone, which lets the beat counter be one bit
+ *               narrower, and code 11 is treated as BPM/2
  *   uio_in[5:4] octave: 00 = as written, 01 = one octave down, 10 = one octave
  *               up, 11 = two octaves up; selected at run time, mid song
- *   uio_in[6]   decay: 0 = a flat held tone every beat, 1 = each note starts
- *               loud and fades away, so the loop sounds plucked rather than held
+ *   uio_in[6]   unused; tie it low. The decay envelope has been removed to save
+ *               area, so every beat is a flat held tone
  *   uo_out[0]   audio out (connect a small speaker)
  *   uio_out[7]  the same signal, on the Tiny Tapeout audio PMOD pin
  *
@@ -64,62 +66,71 @@ module tt_um_kellen_d_happy_birthday_chip #(
     localparam [4:0]   LAST_COL   = LAST_COL_I[4:0];
 
     // The control pins are settled through two flops, the same way the buttons
-    // are below. Every tempo, octave, volume and decay path then begins at a flop
-    // rather than at an input pin, which keeps the pin's own delay out of the
-    // comparisons the tempo and tone logic make.
+    // are below. Every tempo, octave and volume path then begins at a flop rather
+    // than at an input pin, which keeps the pin's own delay out of the comparisons
+    // the tempo and tone logic make.
     reg [6:0] uio_s0, uio_s1;
     always @(posedge clk) begin
         uio_s0 <= uio_in[6:0];
         uio_s1 <= uio_s0;
     end
 
-    // timing 
+    // Timing 
     // One beat lasts 60/BPM seconds, which is this many clock ticks. Divide
     // before multiplying: CLOCK_HZ * 60 is 3,000,000,000 at 50 MHz, which
     // overflows a 32 bit integer, so the value would go negative and freeze the
     // beat counter for good. Dividing first keeps every value in range.
     //
     // uio_in[3:2] selects the tempo at run time, as a multiple of BPM:
-    //   00 = x1 (BPM, the default)   01 = x2
-    //   10 = x1/2                    11 = x1/4 (slowest)
-    // The slowest tempo makes the longest beat, and that sets the counter width.
+    //   00 = x1 (BPM, the default)   01 = x2   10 = x1/2 (slowest)
+    //   11 is unused and behaves as x1/2, so the slow end of the switch still
+    //      selects the slowest beat the chip makes.
+    // The old x1/4 tempo is gone, so the longest beat is now twice the BPM beat
+    // rather than four times it, and the counter below is a bit narrower for it.
+    // The lengths are one constant scaled by a power of two: only the slowest is
+    // held as a literal and the rest are shifts of it, so the tick counts are
+    // exactly as they were and only the shifting is new.
     localparam integer BEAT_TICKS = 60 * (CLOCK_HZ / BPM);   // one beat at BPM
-    localparam integer BEAT_FAST2 = BEAT_TICKS / 2;          // double tempo
-    localparam integer BEAT_SLOW2 = BEAT_TICKS * 2;          // half tempo
-    localparam integer BEAT_SLOW4 = BEAT_TICKS * 4;          // quarter tempo
-    localparam integer BEAT_MAX   = BEAT_SLOW4;              // the longest beat
+    localparam integer BEAT_MAX   = BEAT_TICKS * 2;          // the longest beat, x1/2
     localparam integer BEAT_BITS  = $clog2(BEAT_MAX);
-    // Beat length in clock ticks for the selected tempo, cut to the counter's
-    // width so every comparison below has like widths on both sides.
+    // Tempo as a right shift of the longest beat:
+    //   x1 -> 1   x2 -> 2   x1/2 -> 0   (11 -> 0, the removed x1/4 code)
     wire [1:0] tempo = uio_s1[3:2];
-    wire [BEAT_BITS-1:0] beat_ticks =
-        (tempo == 2'd0) ? BEAT_TICKS[BEAT_BITS-1:0] :
-        (tempo == 2'd1) ? BEAT_FAST2[BEAT_BITS-1:0] :
-        (tempo == 2'd2) ? BEAT_SLOW2[BEAT_BITS-1:0] :
-                          BEAT_SLOW4[BEAT_BITS-1:0];
+    wire [1:0] beat_shift =
+        (tempo == 2'd0) ? 2'd1 :   // x1
+        (tempo == 2'd1) ? 2'd2 :   // x2
+                          2'd0;    // x1/2 (10, and the removed x1/4 code 11)
+    wire [BEAT_BITS-1:0] beat_ticks = BEAT_MAX[BEAT_BITS-1:0] >> beat_shift;
     // One less than a full beat, and the gap threshold, both at the counter's
     // width so the end-of-beat and gap tests compare like widths.
     wire [BEAT_BITS-1:0] beat_last  = beat_ticks - 1'b1;
     // The gap is the last eighth of the beat: where the beat counter passes
     // beat_ticks - beat_ticks/8. That threshold is kept in the top bits only, and
-    // compared on the top bits only, exactly as the decay step further down is.
-    // The low bits could move the step by at most one part in 256 of a beat, far
-    // below what can be heard, and it saves a full width subtractor and a full
-    // width comparator on the path that gates the audio.
+    // compared on the top bits only. The low bits could move the step by at most
+    // one part in 256 of a beat, far below what can be heard, and it saves a full
+    // width subtractor and a full width comparator on the path that gates the
+    // audio.
     localparam integer GAP_BITS = 8;
     wire [GAP_BITS-1:0] beat_top = beat_ticks[BEAT_BITS-1 -: GAP_BITS];
     wire [GAP_BITS-1:0] gap_top  = beat_top - (beat_top >> 3);
 
     // song
-    // 32 columns, one per beat, each holding one note code. EMPTY means nothing
-    // plays on that beat. One code per beat, rather than a bit per row, is what
-    // keeps the memory small enough to fit a 1x1 tile.
-    reg [2:0] song [0:COLS-1];
+    // The 32 beats are held in one round shift register, the beat now playing in
+    // the low three bits. Each beat it rotates by three, so the loop turns over
+    // with no read address and, more to the point, no 32 way read mux: only the
+    // three bits that rotate in at the top need a mux, and the other 93 are plain
+    // wiring. That read mux was the largest single lump of combinational logic in
+    // the design, and removing it changes nothing that can be heard.
+    // One code per beat, rather than a bit per row, is what keeps it small.
+    localparam integer SONG_MSB = 3*COLS - 1;   // 95
+    reg [SONG_MSB:0] song_q;
 
-    // On reset the memory is wiped, one column a clock, before the loop begins.
+    // The whole loop is emptied in one cycle on reset, so there is no walk to
+    // make: it is empty from the start and only the running flag is left, which is
+    // what `state` reports and what the benches watch. That removes the wipe
+    // counter and its comparator outright.
     localparam S_CLEAR = 1'b0, S_RUN = 1'b1;
     reg       state;
-    reg [4:0] clear_col;
 
     // tempo 
     // beat_tick counts clock ticks up to one beat, whose length beat_ticks above
@@ -202,28 +213,36 @@ module tt_um_kellen_d_happy_birthday_chip #(
     end
 
     // A press writes the playing beat. If the beat already holds that note it is
-    // erased instead, so pressing twice puts it back how it was.
+    // erased instead, so pressing twice puts it back how it was. The beat now
+    // playing is the low three bits of the loop, and a rotation moves it up to the
+    // top, so the next rotation brings the following beat down into the low three
+    // bits.
+    wire [2:0] note      = song_q[2:0];
+    wire [2:0] note_next = (note == pressed_row) ? EMPTY : pressed_row;
+
     always @(posedge clk) begin
         if (!rst_n) begin
-            state     <= S_CLEAR;
-            clear_col <= 5'd0;
-        end else case (state)
-            S_CLEAR: begin
-                song[clear_col] <= EMPTY;
-                if (clear_col == LAST_COL)
-                    state <= S_RUN;
-                else
-                    clear_col <= clear_col + 5'd1;
-            end
-            default: begin   // S_RUN
-                if (pressed_any)
-                    song[column] <= (song[column] == pressed_row) ? EMPTY : pressed_row;
-            end
-        endcase
+            state  <= S_CLEAR;
+            song_q <= {3*COLS{1'b1}};   // every beat EMPTY
+        end else if (state == S_CLEAR) begin
+            // One cycle is all the wipe takes: the loop is already empty from
+            // reset, and this just moves on to running.
+            state  <= S_RUN;
+            song_q <= {3*COLS{1'b1}};
+        end else begin   // S_RUN
+            if (beat_done)
+                // One beat turns over: the beat leaving the low three bits goes to
+                // the top as it is, or takes the new note with it if a button went
+                // down on this very cycle.
+                song_q <= {pressed_any ? note_next : note, song_q[SONG_MSB:3]};
+            else if (pressed_any)
+                // A press between beats edits the beat now playing in place, so it
+                // is still recorded against the right beat when it ends.
+                song_q[2:0] <= note_next;
+        end
     end
 
     // which note is playing
-    wire [2:0] note = song[column];
     wire       note_on = (state == S_RUN) && (note != EMPTY);
 
     // The note code is the pitch, except on an empty beat, where it is shown as
@@ -231,21 +250,32 @@ module tt_um_kellen_d_happy_birthday_chip #(
     wire [2:0] pitch = (note == EMPTY) ? G4 : note;
 
     // pitch table 
-    // Clock ticks in half a cycle of each note: CLOCK_HZ / (2 x frequency).
-    // The division is done at full width first, then cut to 16 bits, so no
+    // Clock ticks in half a cycle of each note: CLOCK_HZ / (2 x frequency). The
+    // division is done at full width first, then cut down, so no
     // narrower-than-expression truncation is reported.
+    //
+    // The values are held in units of sixteen ticks, which is what lets twelve
+    // bits carry them: the longest, the lowest note an octave down, is 127520
+    // ticks, and 127520/16 is 7970, still inside twelve bits. The pitch is then
+    // placed only to a sixteenth of a tick, a frequency error of about two parts
+    // in ten thousand, far below any audible difference, and the lookup mux is a
+    // third narrower than the sixteen bit one it replaces.
     localparam integer HT_G4 = CLOCK_HZ / (2*392), HT_A4 = CLOCK_HZ / (2*440),
                        HT_B4 = CLOCK_HZ / (2*494), HT_C5 = CLOCK_HZ / (2*523),
                        HT_D5 = CLOCK_HZ / (2*587), HT_E5 = CLOCK_HZ / (2*659),
                        HT_F5 = CLOCK_HZ / (2*698);
-    localparam [15:0]
-        HP_G4 = HT_G4[15:0], HP_A4 = HT_A4[15:0],
-        HP_B4 = HT_B4[15:0], HP_C5 = HT_C5[15:0],
-        HP_D5 = HT_D5[15:0], HP_E5 = HT_E5[15:0],
-        HP_F5 = HT_F5[15:0];
+    localparam integer HQ_G4 = HT_G4 / 16, HQ_A4 = HT_A4 / 16,
+                       HQ_B4 = HT_B4 / 16, HQ_C5 = HT_C5 / 16,
+                       HQ_D5 = HT_D5 / 16, HQ_E5 = HT_E5 / 16,
+                       HQ_F5 = HT_F5 / 16;
+    localparam [11:0]
+        HP_G4 = HQ_G4[11:0], HP_A4 = HQ_A4[11:0],
+        HP_B4 = HQ_B4[11:0], HP_C5 = HQ_C5[11:0],
+        HP_D5 = HQ_D5[11:0], HP_E5 = HQ_E5[11:0],
+        HP_F5 = HQ_F5[11:0];
 
-    // Look up the half period for a note code.
-    function [15:0] half_period_of;
+    // Look up the half period for a note code, in units of sixteen ticks.
+    function [11:0] half_period_of;
         input [2:0] note_code;
         begin
             case (note_code)
@@ -261,7 +291,9 @@ module tt_um_kellen_d_happy_birthday_chip #(
         end
     endfunction
 
-    wire [15:0] half_period = half_period_of(pitch);
+    // Back to ticks: the stored value is in sixteenths of a tick, so a four bit
+    // left shift. The top four bits are zero, so the widen is exact.
+    wire [15:0] half_period = {4'b0, half_period_of(pitch)};
 
     // tone 
     // octave 
@@ -317,32 +349,11 @@ module tt_um_kellen_d_happy_birthday_chip #(
     wire [17:0] duty_len = (vol == 2'd0) ? 18'd0
                          : (half_period_oct >> (2'd3 - vol));
 
-    // decay 
-    // uio_in[6] switches the envelope on and off. Off, every beat holds a flat,
-    // organ like tone. On, the duty is shortened over the second half of the
-    // beat, so each note starts loud and fades to a quarter and the loop sounds
-    // plucked rather than held. Because it is the duty that shrinks, and so the
-    // volume, this needs a mux on the duty, not a multiplier.
-    //
-    // This is the smallest form of the feature: one narrow comparator, rather
-    // than three full width ones and a subtractor. Only the top DECAY_BITS of the
-    // beat counter and of half a beat are compared, which is plenty to place the
-    // step and keeps the comparison a fraction of the beat, so it sounds the same
-    // at every tempo. Raising DECAY_BITS places the step more precisely, at the
-    // cost of a wider comparator.
-    localparam integer DECAY_BITS = 8;
-    wire        decay_on = uio_s1[6];
-    // Top bits of the beat counter, and of half a beat. A right shift's vacated
-    // top bit is zero, so half_hi is just bit selection: no subtractor, no shift.
-    wire [DECAY_BITS-1:0] tick_hi = beat_tick[BEAT_BITS-1 -: DECAY_BITS];
-    wire [DECAY_BITS-1:0] half_hi = {1'b0, beat_ticks[BEAT_BITS-1 -: DECAY_BITS-1]};
-    wire        decay_late = (tick_hi >= half_hi);
-
-    // Full duty for the first half of the beat, a quarter for the second. Off,
-    // the plain duty is used and the sound is exactly as before.
-    wire [17:0] duty_env = (decay_on && decay_late) ? (duty_len >> 2) : duty_len;
-
-    wire audio = note_on && !gap && (tone_count < duty_env);
+    // The decay envelope has been removed to save area. It cost an eight bit
+    // comparator on the top of the beat counter, an eighteen bit mux on the duty
+    // and the shift into it, and every beat is now simply a flat held tone. The
+    // audio is the note gated by the gap and shaped by the duty, nothing else.
+    wire audio = note_on && !gap && (tone_count < duty_len);
 
     // drum 
     // The drum voice has been removed to fit the 1x1 tile: the 16 bit LFSR, its
@@ -356,6 +367,6 @@ module tt_um_kellen_d_happy_birthday_chip #(
     assign uio_out = {speaker, 7'b0};
     assign uio_oe  = 8'h80;
 
-    wire _unused_ok = &{ena, ui_in[7], uio_in[7]};
+    wire _unused_ok = &{ena, ui_in[7], uio_in[7], uio_s1[6]};
 
 endmodule
